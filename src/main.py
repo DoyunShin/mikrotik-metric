@@ -1,0 +1,46 @@
+import sys
+
+import roul.thread
+import urllib3
+
+from .clickhouse import initialize_database
+from .collector import collect_and_push_metrics
+from .config import load_settings
+from .geoip import GeoIP
+
+
+def main() -> None:
+    """Initialize storage and lookup data, then schedule collection.
+
+    Returns:
+        None. The collector runs until interrupted.
+    """
+    settings = load_settings()
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    print("MikroTik to ClickHouse data pusher started.")
+    try:
+        initialize_database(settings)
+    except Exception as exc:
+        print(f"Error initializing ClickHouse: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    geoip = GeoIP(settings.geoip_db_dir, settings.user_agent)
+    try:
+        try:
+            geoip.load_geoip_db()
+            geoip.update_asn()
+        except Exception as exc:
+            sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
+
+        if not roul.thread.start("scrape_and_push", settings.scrape_interval, collect_and_push_metrics, settings, geoip):
+            sys.exit("Failed to start the collector scheduler")
+        try:
+            geoip.refresh_databases()
+        finally:
+            roul.thread.stop("scrape_and_push")
+    finally:
+        geoip.close()
+
+
+if __name__ == "__main__":
+    main()
