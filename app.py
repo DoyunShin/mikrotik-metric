@@ -30,7 +30,7 @@ if os.path.exists('.env'):
                     key, value = line.split('=', 1)
                     # Remove potential quotes around values
                     value = value.strip().strip("'").strip('"')
-                    os.environ[key.strip()] = value
+                    os.environ.setdefault(key.strip(), value)
     except Exception as e:
         print(f"Warning: Failed to load .env file: {e}", file=sys.stderr)
 
