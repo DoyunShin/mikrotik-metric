@@ -8,6 +8,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import Mock, patch
 
+from roul.ip.prefix import PrefixTable
+
 import app
 
 
@@ -127,31 +129,29 @@ class CollectorTests(unittest.TestCase):
             reader.close.assert_called_once()
         self.assertEqual(app.get_geo_info_from_ip.cache_info().currsize, 0)
 
+    def test_scheduler_rejection_stops_startup(self) -> None:
+        self.enterContext(patch.object(app, "load_geoip_db"))
+        self.enterContext(patch.object(app, "update_asn"))
+        self.enterContext(patch.object(app.roul.thread, "start", return_value=False))
+        with self.assertRaisesRegex(SystemExit, "scheduler"):
+            app.main()
+
     def test_asn_refresh(self) -> None:
         ip = "1.1.1.1"
         self.enterContext(patch.object(app, "asn_names", {}))
-        self.enterContext(patch.object(app, "asn_table", app.asn_table))
-        self.enterContext(patch.object(app.roul.asn, "update"))
-        table = app.roul.ip.radix.RadixTree(bit_length=32)
+        self.enterContext(patch.object(app, "asn_table", PrefixTable(32)))
+        update = self.enterContext(patch.object(app.roul.asn, "update"))
+        table = PrefixTable(32)
+        table.add("1.1.1.0/24", 123)
         self.enterContext(patch.object(app.roul.asn, "TABLE_IPV4", table))
         self.enterContext(patch.object(app.roul.asn, "ASNS", {123: "Example"}))
         self.assertEqual(app.get_geo_info_from_ip(ip)["asn"], 0)
-        table.add("1.1.1.0/24", 123)
         app.update_asn()
         self.assertEqual(app.get_geo_info_from_ip(ip)["asn"], 123)
-        previous = (app.roul.asn.TABLE_IPV6, app.roul.asn.UPDATED_AT)
+        self.assertEqual(app.get_geo_info_from_ip(ip)["asn_name"], "Example")
 
-        def publish_empty_data() -> None:
-            app.roul.asn.ASNS = {}
-            app.roul.asn.TABLE_IPV4 = app.roul.ip.radix.RadixTree(bit_length=32)
-            app.roul.asn.TABLE_IPV6 = None
-            app.roul.asn.UPDATED_AT = 42
-
-        app.roul.asn.update.side_effect = publish_empty_data
-        with self.assertRaises(RuntimeError):
+        update.side_effect = ValueError("Empty ASN data")
+        with self.assertRaisesRegex(ValueError, "Empty ASN data"):
             app.update_asn()
-        self.assertIs(app.roul.asn.TABLE_IPV4, table)
-        self.assertEqual(app.roul.asn.ASNS, {123: "Example"})
-        self.assertEqual((app.roul.asn.TABLE_IPV6, app.roul.asn.UPDATED_AT), previous)
         self.assertEqual(app.get_geo_info_from_ip.cache_info().currsize, 1)
         self.assertEqual(app.get_geo_info_from_ip("1.1.1.2")["asn"], 123)

@@ -87,16 +87,8 @@ def load_geoip_db() -> None:
 
 def update_asn() -> None:
     global asn_names, asn_table
-    # Keep lookups on the last complete snapshot during the network download.
-    previous = (roul.asn.ASNS, roul.asn.TABLE_IPV4, roul.asn.TABLE_IPV6, roul.asn.UPDATED_AT)
-    try:
-        roul.asn.update()
-        root = roul.asn.TABLE_IPV4.root
-        if not roul.asn.ASNS or (root.left is None and root.right is None and root.data == -1):
-            raise RuntimeError("Empty ASN data")
-    except Exception:
-        roul.asn.ASNS, roul.asn.TABLE_IPV4, roul.asn.TABLE_IPV6, roul.asn.UPDATED_AT = previous
-        raise
+    # roul publishes validated tables only after both feeds succeed.
+    roul.asn.update()
     with geo_lock:
         asn_names, asn_table = roul.asn.ASNS, roul.asn.TABLE_IPV4
         get_geo_info_from_ip.cache_clear()
@@ -385,8 +377,9 @@ def main() -> None:
     except Exception as exc:
         sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
 
+    if not roul.thread.start("scrape_and_push", SCRAPE_INTERVAL, collect_and_push_metrics):
+        sys.exit("Failed to start the collector scheduler")
     threading.Thread(target=refresh_databases, daemon=True).start()
-    roul.thread.start("scrape_and_push", SCRAPE_INTERVAL, collect_and_push_metrics)
 
     while True:
         time.sleep(3600)
