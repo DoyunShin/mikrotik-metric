@@ -3,7 +3,9 @@ import sys
 import os
 import re
 import ipaddress
+import threading
 import geoip2.database
+from geoip2.errors import AddressNotFoundError
 from datetime import datetime
 from clickhouse_driver import Client
 from hashlib import sha256
@@ -11,7 +13,6 @@ from functools import lru_cache
 import requests
 import urllib3
 import roul
-import roul.ip
 import roul.asn
 import roul.thread
 
@@ -30,7 +31,7 @@ if os.path.exists('.env'):
                     key, value = line.split('=', 1)
                     # Remove potential quotes around values
                     value = value.strip().strip("'").strip('"')
-                    os.environ[key.strip()] = value
+                    os.environ.setdefault(key.strip(), value)
     except Exception as e:
         print(f"Warning: Failed to load .env file: {e}", file=sys.stderr)
 
@@ -56,62 +57,95 @@ COUNTRY_DB_PATH = os.path.join(GEOIP_DB_DIR, 'GeoLite2-Country.mmdb')
 CITY_DB_PATH = os.path.join(GEOIP_DB_DIR, 'GeoLite2-City.mmdb')
 roul.asn.UA = os.getenv('UA', 'MikrotikTrafficScraper - yourmail@orgdomain.net')
 
-country_reader: geoip2.database.Reader
-city_reader: geoip2.database.Reader
+country_reader: geoip2.database.Reader | None = None
+city_reader: geoip2.database.Reader | None = None
+geo_lock = threading.Lock()
+asn_names = roul.asn.ASNS
+asn_table = roul.asn.TABLE_IPV4
 
-def load_geoip_db():
+
+def load_geoip_db() -> None:
     global country_reader, city_reader
+    country = geoip2.database.Reader(COUNTRY_DB_PATH)
     try:
-        country_reader = geoip2.database.Reader(COUNTRY_DB_PATH)
-    except FileNotFoundError:
-        print(f"Error: Country database file not found at '{COUNTRY_DB_PATH}'.", file=sys.stderr)
-        sys.exit(1)
+        city = geoip2.database.Reader(CITY_DB_PATH)
+    except Exception:
+        country.close()
+        raise
+
+    with geo_lock:
+        previous = (country_reader, city_reader)
+        country_reader, city_reader = country, city
+        get_geo_info_from_ip.cache_clear()
+    for reader in previous:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception as exc:
+                print(f"Error closing replaced GeoIP reader: {exc}", file=sys.stderr)
+
+
+def update_asn() -> None:
+    global asn_names, asn_table
+    # roul publishes validated tables only after both feeds succeed.
+    roul.asn.update()
+    with geo_lock:
+        asn_names, asn_table = roul.asn.ASNS, roul.asn.TABLE_IPV4
+        get_geo_info_from_ip.cache_clear()
+
+
+def refresh_databases() -> None:
+    while True:
+        time.sleep(86400)
+        for refresh in (load_geoip_db, update_asn):
+            try:
+                refresh()
+            except Exception as exc:
+                print(f"Error refreshing {refresh.__name__}: {exc}", file=sys.stderr)
+
+
+class InvalidConnection(ValueError):
+    """A router record cannot be represented by the table schema."""
+
+
+def parse_unsigned(value: str | int, bits: int) -> int:
+    if type(value) not in (str, int):
+        raise InvalidConnection("Invalid numeric field")
     try:
-        city_reader = geoip2.database.Reader(CITY_DB_PATH)
-    except FileNotFoundError:
-        print(f"Error: City database file not found at '{CITY_DB_PATH}'.", file=sys.stderr)
-        sys.exit(1)
+        number = int(value)
+    except ValueError as exc:
+        raise InvalidConnection("Invalid numeric field") from exc
+    if not 0 <= number < 2 ** bits:
+        raise InvalidConnection(f"Value outside UInt{bits} range")
+    return number
+
 
 def split_ip_port(address: str, conn: dict, prefix: str) -> tuple[str, int]:
-    # Check if port is already in the address string (e.g., "1.1.1.1:80")
-    parts = address.split(':')
-    if len(parts) == 2:
-        return parts[0], int(parts[1])
-    
-    # If not, try to get it from the separate port field (e.g., "src-port")
-    port = conn.get(f'{prefix}-port')
-    if port:
-        try:
-            return address, int(port)
-        except ValueError:
-            pass
-            
-    return address, 0
+    if not isinstance(address, str):
+        raise InvalidConnection("Invalid address")
+    ip, separator, port = address.partition(':')
+    try:
+        ipaddress.IPv4Address(ip)
+    except ipaddress.AddressValueError as exc:
+        raise InvalidConnection("Invalid IPv4 address") from exc
+    return ip, parse_unsigned(port if separator else conn.get(f'{prefix}-port', 0), 16)
+
 
 def parse_timeout(timeout_str: str) -> int:
-    # Handle HH:MM:SS format
-    if ':' in timeout_str:
-        parts = timeout_str.split(':')
-        if len(parts) == 3: # HH:MM:SS
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-        if len(parts) == 2: # MM:SS
-            return int(parts[0]) * 60 + int(parts[1])
-            
-    # Handle "1d2h3m4s" or "10s" format
-    total_seconds = 0
-    matches = re.findall(r'(\d+)([dhms])', timeout_str)
-    if matches:
-        multipliers = {'d': 86400, 'h': 3600, 'm': 60, 's': 1}
-        for val, unit in matches:
-            total_seconds += int(val) * multipliers.get(unit, 0)
-        return total_seconds
-        
-    # Fallback to simple digits (assume seconds)
-    digits = re.findall(r'(\d+)', timeout_str)
-    if digits:
-        return int(digits[0])
-        
-    return 0
+    if not isinstance(timeout_str, str):
+        raise InvalidConnection("Invalid timeout")
+    if re.fullmatch(r'\d+(?::\d+){1,2}', timeout_str):
+        seconds = 0
+        for part in timeout_str.split(':'):
+            seconds = seconds * 60 + parse_unsigned(part, 32)
+    elif re.fullmatch(r'(?:\d+[wdhms])+', timeout_str):
+        multipliers = {'w': 604800, 'd': 86400, 'h': 3600, 'm': 60, 's': 1}
+        seconds = sum(parse_unsigned(val, 32) * multipliers[unit]
+                      for val, unit in re.findall(r'(\d+)([wdhms])', timeout_str))
+    else:
+        return parse_unsigned(timeout_str, 32)
+    return parse_unsigned(seconds, 32)
+
 
 def is_ip_private(ip_str: str) -> bool:
     try:
@@ -119,77 +153,143 @@ def is_ip_private(ip_str: str) -> bool:
     except ValueError:
         return False
 
+
 @lru_cache(maxsize=16384)
-def get_geo_info_from_ip(ipaddr: str):
-    if not roul.ip.is_valid(ipaddr):
-        raise ValueError(f"Invalid IP address: {ipaddr}")
-    
+def get_geo_info_from_ip(ipaddr: str) -> dict[str, str | int | float]:
     try:
-        this_city_reader = city_reader.city(ipaddr)
-    except Exception:
-        this_city_reader = None
-    
-    try:
-        if this_city_reader:
-            iso_code = this_city_reader.registered_country.iso_code
-            full_name = this_city_reader.registered_country.name
-        else:
-            iso_code = ""
-            full_name = ""
-    except Exception as e:
-        print(f"Error fetching country info for {ipaddr}: {e}", file=sys.stderr)
-        iso_code = ""
-        full_name = ""
+        city = city_reader.city(ipaddr)
+    except AddressNotFoundError:
+        city = None
 
     try:
-        asn = roul.asn.search_asn_as_ip(ipaddr)
-        asn_name = roul.asn.search_asn_name(asn)
-    except Exception:
+        asn = asn_table.search_best(ipaddr)
+        asn_name = asn_names[asn]
+    except (ValueError, KeyError):
         asn = 0
         asn_name = ""
 
-    try:
-        if this_city_reader:
-            latitude = this_city_reader.location.latitude
-            longitude = this_city_reader.location.longitude
-        else:
-            latitude = 0.0
-            longitude = 0.0
-    except Exception as e:
-        print(f"Error fetching location info for {ipaddr}: {e}", file=sys.stderr)
-        latitude = 0.0
-        longitude = 0.0
-
-    try:
-        if this_city_reader:
-            city_name = this_city_reader.city.name
-        else:
-            city_name = ""
-    except Exception as e:
-        print(f"Error fetching city info for {ipaddr}: {e}", file=sys.stderr)
-        city_name = ""
-    
-    iso_code = "" if not iso_code else str(iso_code)[:2]
-    full_name = "" if not full_name else full_name
-    asn = 0 if not asn else asn
-    asn_name = "" if not asn_name else asn_name
-    latitude = 0.0 if not latitude else latitude
-    longitude = 0.0 if not longitude else longitude
-    city_name = "" if not city_name else city_name
-
-    data: dict[str, str | int | float] = {
+    return {
         "asn": asn,
-        "asn_name": asn_name,
-        "country": iso_code,
-        "country_name": full_name,
-        "city": city_name,
-        "latitude": int(latitude * 1000),
-        "longitude": int(longitude * 1000)
+        "asn_name": asn_name or "",
+        "country": (city.registered_country.iso_code or "")[:2] if city else "",
+        "country_name": (city.registered_country.name or "") if city else "",
+        "city": (city.city.name or "") if city else "",
+        "latitude": int((city.location.latitude or 0) * 1000) if city else 0,
+        "longitude": int((city.location.longitude or 0) * 1000) if city else 0,
     }
 
-    return data
 
-def collect_and_push_metrics(retry: bool = False):
+def build_records(conn: dict, current_time: datetime) -> tuple[tuple, tuple]:
+    if not isinstance(conn, dict):
+        raise InvalidConnection("Invalid connection")
+    _id = conn.get('.id', '0')
+    src_address_full = conn.get('src-address', 'unknown')
+    dst_address_full = conn.get('dst-address', 'unknown')
+    reply_src_address_full = conn.get('reply-src-address', 'unknown')
+    reply_dst_address_full = conn.get('reply-dst-address', 'unknown')
+    protocol = conn.get('protocol', 'unknown')
+    orig_bytes = parse_unsigned(conn.get('orig-bytes', '0'), 64)
+    orig_packets = parse_unsigned(conn.get('orig-packets', '0'), 64)
+    orig_rate = parse_unsigned(conn.get('orig-rate', '0'), 64)
+    orig_fasttrack_bytes = parse_unsigned(conn.get('orig-fasttrack-bytes', '0'), 64)
+    orig_fasttrack_packets = parse_unsigned(conn.get('orig-fasttrack-packets', '0'), 64)
+    repl_bytes = parse_unsigned(conn.get('repl-bytes', '0'), 64)
+    repl_packets = parse_unsigned(conn.get('repl-packets', '0'), 64)
+    repl_rate = parse_unsigned(conn.get('repl-rate', '0'), 64)
+    repl_fasttrack_bytes = parse_unsigned(conn.get('repl-fasttrack-bytes', '0'), 64)
+    repl_fasttrack_packets = parse_unsigned(conn.get('repl-fasttrack-packets', '0'), 64)
+    tcp_state = conn.get('tcp-state', 'none')
+    if not isinstance(protocol, str) or not isinstance(tcp_state, str):
+        raise InvalidConnection("Invalid protocol or TCP state")
+    timeout_str = conn.get('timeout', '0')
+    timeout = parse_timeout(timeout_str)
+
+    connection_id = sha256(f"{_id}{src_address_full}{dst_address_full}{protocol}".encode()).hexdigest()
+
+    if protocol == "tcp":
+        tcp_state = conn.get('tcp-state', 'unknown')
+
+    src_ip, src_port = split_ip_port(src_address_full, conn, 'src')
+    dst_ip, dst_port = split_ip_port(dst_address_full, conn, 'dst')
+    reply_src_ip, reply_src_port = split_ip_port(reply_src_address_full, conn, 'reply-src')
+    reply_dst_ip, reply_dst_port = split_ip_port(reply_dst_address_full, conn, 'reply-dst')
+
+    # Determine if connection is strictly private (both ends are private)
+    is_private = 1 if (is_ip_private(src_ip) and is_ip_private(dst_ip)) else 0
+
+    with geo_lock:
+        src_geo_info = get_geo_info_from_ip(src_ip)
+        dst_geo_info = get_geo_info_from_ip(dst_ip)
+        reply_src_geo_info = get_geo_info_from_ip(reply_src_ip)
+        reply_dst_geo_info = get_geo_info_from_ip(reply_dst_ip)
+
+    return (
+        (
+            current_time,
+            connection_id,
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            protocol,
+            orig_bytes,
+            orig_packets,
+            orig_rate,
+            orig_fasttrack_bytes,
+            orig_fasttrack_packets,
+            tcp_state,
+            timeout,
+            src_geo_info['asn'],
+            src_geo_info['asn_name'],
+            src_geo_info['country'],
+            src_geo_info['country_name'],
+            src_geo_info['city'],
+            src_geo_info['latitude'],
+            src_geo_info['longitude'],
+            dst_geo_info['asn'],
+            dst_geo_info['asn_name'],
+            dst_geo_info['country'],
+            dst_geo_info['country_name'],
+            dst_geo_info['city'],
+            dst_geo_info['latitude'],
+            dst_geo_info['longitude'],
+            is_private
+        ),
+        (
+            current_time,
+            connection_id,
+            reply_src_ip,
+            reply_src_port,
+            reply_dst_ip,
+            reply_dst_port,
+            protocol,
+            repl_bytes,
+            repl_packets,
+            repl_rate,
+            repl_fasttrack_bytes,
+            repl_fasttrack_packets,
+            tcp_state,
+            timeout,
+            reply_src_geo_info['asn'],
+            reply_src_geo_info['asn_name'],
+            reply_src_geo_info['country'],
+            reply_src_geo_info['country_name'],
+            reply_src_geo_info['city'],
+            reply_src_geo_info['latitude'],
+            reply_src_geo_info['longitude'],
+            reply_dst_geo_info['asn'],
+            reply_dst_geo_info['asn_name'],
+            reply_dst_geo_info['country'],
+            reply_dst_geo_info['country_name'],
+            reply_dst_geo_info['city'],
+            reply_dst_geo_info['latitude'],
+            reply_dst_geo_info['longitude'],
+            is_private
+        ),
+    )
+
+
+def collect_and_push_metrics(retry: bool = False) -> None:
     print(f"[{time.ctime()}] Cycle Started.")
     start_ts = time.time()
     try:
@@ -211,111 +311,14 @@ def collect_and_push_metrics(retry: bool = False):
 
         # Measure Processing time
         process_start = time.time()
+        skipped = 0
         for conn in connections:
-            _id = conn.get('.id', '0')
-            src_address_full = conn.get('src-address', 'unknown')
-            dst_address_full = conn.get('dst-address', 'unknown')
-            reply_src_address_full = conn.get('reply-src-address', 'unknown')
-            reply_dst_address_full = conn.get('reply-dst-address', 'unknown')
-            protocol = conn.get('protocol', 'unknown')
-            orig_bytes = int(conn.get('orig-bytes', '0'))
-            orig_packets = int(conn.get('orig-packets', '0'))
-            orig_rate = int(conn.get('orig-rate', '0'))
-            orig_fasttrack_bytes = int(conn.get('orig-fasttrack-bytes', '0'))
-            orig_fasttrack_packets = int(conn.get('orig-fasttrack-packets', '0'))
-            repl_bytes = int(conn.get('repl-bytes', '0'))
-            repl_packets = int(conn.get('repl-packets', '0'))
-            repl_rate = int(conn.get('repl-rate', '0'))
-            repl_fasttrack_bytes = int(conn.get('repl-fasttrack-bytes', '0'))
-            repl_fasttrack_packets = int(conn.get('repl-fasttrack-packets', '0'))
-            tcp_state = conn.get('tcp-state', 'none')
-            timeout_str = conn.get('timeout', '0')
-            timeout = parse_timeout(timeout_str)
-            
-            connection_id = sha256(f"{_id}{src_address_full}{dst_address_full}{protocol}".encode()).hexdigest()
-            
-            if protocol == "tcp":
-                tcp_state = conn.get('tcp-state', 'unknown')
-
-            src_ip, src_port = split_ip_port(src_address_full, conn, 'src')
-            dst_ip, dst_port = split_ip_port(dst_address_full, conn, 'dst')
-            reply_src_ip, reply_src_port = split_ip_port(reply_src_address_full, conn, 'reply-src')
-            reply_dst_ip, reply_dst_port = split_ip_port(reply_dst_address_full, conn, 'reply-dst')
-            
-            # Determine if connection is strictly private (both ends are private)
-            is_private = 1 if (is_ip_private(src_ip) and is_ip_private(dst_ip)) else 0
-            
-            src_geo_info = get_geo_info_from_ip(src_ip)
-            dst_geo_info = get_geo_info_from_ip(dst_ip)
-            reply_src_geo_info = get_geo_info_from_ip(reply_src_ip)
-            reply_dst_geo_info = get_geo_info_from_ip(reply_dst_ip)
-            
             try:
-                records_to_insert.append((
-                    current_time,
-                    connection_id,
-                    src_ip,
-                    src_port,
-                    dst_ip,
-                    dst_port,
-                    protocol,
-                    orig_bytes,
-                    orig_packets,
-                    orig_rate,
-                    orig_fasttrack_bytes,
-                    orig_fasttrack_packets,
-                    tcp_state,
-                    timeout,
-                    src_geo_info['asn'],
-                    src_geo_info['asn_name'],
-                    src_geo_info['country'],
-                    src_geo_info['country_name'],
-                    src_geo_info['city'],
-                    src_geo_info['latitude'],
-                    src_geo_info['longitude'],
-                    dst_geo_info['asn'],
-                    dst_geo_info['asn_name'],
-                    dst_geo_info['country'],
-                    dst_geo_info['country_name'],
-                    dst_geo_info['city'],
-                    dst_geo_info['latitude'],
-                    dst_geo_info['longitude'],
-                    is_private
-                ))
-                records_to_insert.append((
-                    current_time,
-                    connection_id,
-                    reply_src_ip,
-                    reply_src_port,
-                    reply_dst_ip,
-                    reply_dst_port,
-                    protocol,
-                    repl_bytes,
-                    repl_packets,
-                    repl_rate,
-                    repl_fasttrack_bytes,
-                    repl_fasttrack_packets,
-                    tcp_state,
-                    timeout,
-                    reply_src_geo_info['asn'],
-                    reply_src_geo_info['asn_name'],
-                    reply_src_geo_info['country'],
-                    reply_src_geo_info['country_name'],
-                    reply_src_geo_info['city'],
-                    reply_src_geo_info['latitude'],
-                    reply_src_geo_info['longitude'],
-                    reply_dst_geo_info['asn'],
-                    reply_dst_geo_info['asn_name'],
-                    reply_dst_geo_info['country'],
-                    reply_dst_geo_info['country_name'],
-                    reply_dst_geo_info['city'],
-                    reply_dst_geo_info['latitude'],
-                    reply_dst_geo_info['longitude'],
-                    is_private
-                ))
-            except (ValueError, TypeError) as e:
-                print(f"[{time.ctime()}] Skipping record due to error: {e}", file=sys.stderr)
-                continue
+                records_to_insert.extend(build_records(conn, current_time))
+            except InvalidConnection:
+                skipped += 1
+        if skipped:
+            print(f"[{time.ctime()}] Skipped {skipped} invalid connections.", file=sys.stderr)
 
         process_duration = time.time() - process_start
         
@@ -344,7 +347,7 @@ def collect_and_push_metrics(retry: bool = False):
         print(f"[{time.ctime()}] An unexpected error occurred: {e}", file=sys.stderr)
 
 
-def main():
+def main() -> None:
     print("MikroTik to ClickHouse data pusher started.")
 
     # Check clickhouse connection & Create DB if needed
@@ -368,13 +371,15 @@ def main():
         print(f"Error initializing ClickHouse: {e}", file=sys.stderr)
         sys.exit(1)
     
-    roul.thread.start("update_bgptools", 86400, roul.asn.update)
-    roul.thread.start("update_geoip2", 86400, load_geoip_db)
+    try:
+        load_geoip_db()
+        update_asn()
+    except Exception as exc:
+        sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
 
-    while roul.asn.UPDATED_AT == 0:
-        time.sleep(1)
-
-    roul.thread.start("scrape_and_push", SCRAPE_INTERVAL, collect_and_push_metrics)
+    if not roul.thread.start("scrape_and_push", SCRAPE_INTERVAL, collect_and_push_metrics):
+        sys.exit("Failed to start the collector scheduler")
+    threading.Thread(target=refresh_databases, daemon=True).start()
 
     while True:
         time.sleep(3600)
