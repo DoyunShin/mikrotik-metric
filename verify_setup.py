@@ -1,13 +1,12 @@
-import importlib
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
-from types import ModuleType
 import uuid
+from pathlib import Path
 
-from clickhouse_driver import Client
+from src.clickhouse import create_client
+from src.config import Settings, load_settings
 
 
 APP_PATH = Path(__file__).with_name("app.py")
@@ -20,32 +19,19 @@ def generate_test_database_name() -> str:
     return f"mikrotik_verify_{uuid.uuid4().hex}"
 
 
-def load_app_for_database(database_name: str) -> ModuleType:
-    """Load the application after selecting its isolated test database."""
+def load_test_settings(database_name: str) -> Settings:
+    """Select the isolated database before reading the environment."""
     os.environ["CLICKHOUSE_DB"] = database_name
     os.environ["CLICKHOUSE_TABLE"] = TEST_TABLE
-    return importlib.import_module("app")
+    return load_settings()
 
 
-def create_client(app_module: ModuleType, database: str | None = None) -> Client:
-    """Create a ClickHouse client using application connection settings."""
-    settings = {
-        "host": app_module.CLICKHOUSE_HOST,
-        "port": app_module.CLICKHOUSE_PORT,
-        "user": app_module.CLICKHOUSE_USER,
-        "password": app_module.CLICKHOUSE_PASSWORD,
-    }
-    if database is not None:
-        settings["database"] = database
-    return Client(**settings)
-
-
-def wait_for_clickhouse(app_module: ModuleType, attempts: int = 30) -> bool:
+def wait_for_clickhouse(settings: Settings, attempts: int = 30) -> bool:
     """Wait until ClickHouse accepts a query."""
     print("Waiting for ClickHouse to be ready...")
     for _ in range(attempts):
         try:
-            create_client(app_module).execute("SELECT 1")
+            create_client(settings).execute("SELECT 1")
             print("ClickHouse is ready.")
             return True
         except Exception as error:
@@ -54,14 +40,14 @@ def wait_for_clickhouse(app_module: ModuleType, attempts: int = 30) -> bool:
     return False
 
 
-def create_test_database(app_module: ModuleType, database_name: str) -> None:
+def create_test_database(settings: Settings, database_name: str) -> None:
     """Create the isolated database and fail if its name already exists."""
-    create_client(app_module).execute(f"CREATE DATABASE {database_name}")
+    create_client(settings).execute(f"CREATE DATABASE {database_name}")
 
 
-def drop_test_database(app_module: ModuleType, database_name: str) -> None:
+def drop_test_database(settings: Settings, database_name: str) -> None:
     """Drop the database created and owned by this verification run."""
-    create_client(app_module).execute(f"DROP DATABASE {database_name}")
+    create_client(settings).execute(f"DROP DATABASE {database_name}")
 
 
 def run_application(database_name: str, runtime_seconds: int) -> None:
@@ -87,9 +73,9 @@ def run_application(database_name: str, runtime_seconds: int) -> None:
     raise RuntimeError(f"Collector exited early with status {exit_code}")
 
 
-def get_row_count(app_module: ModuleType, database_name: str) -> int:
+def get_row_count(settings: Settings, database_name: str) -> int:
     """Return the number of rows collected in the isolated database."""
-    client = create_client(app_module, database_name)
+    client = create_client(settings, database_name)
     result = client.execute(f"SELECT count() FROM {TEST_TABLE}")
     return result[0][0]
 
@@ -97,20 +83,20 @@ def get_row_count(app_module: ModuleType, database_name: str) -> int:
 def run_test(runtime_seconds: int = DEFAULT_RUNTIME_SECONDS) -> int:
     """Run an isolated collector verification and return a process exit code."""
     database_name = generate_test_database_name()
-    app_module = load_app_for_database(database_name)
+    settings = load_test_settings(database_name)
     database_created = False
     result = 1
 
     try:
-        if not wait_for_clickhouse(app_module):
+        if not wait_for_clickhouse(settings):
             print("Failed to connect to ClickHouse.", file=sys.stderr)
         else:
-            create_test_database(app_module, database_name)
+            create_test_database(settings, database_name)
             database_created = True
             print(f"Created isolated test database '{database_name}'.")
 
             run_application(database_name, runtime_seconds)
-            row_count = get_row_count(app_module, database_name)
+            row_count = get_row_count(settings, database_name)
             print(f"Data rows: {row_count}")
 
             if row_count == 0:
@@ -122,7 +108,7 @@ def run_test(runtime_seconds: int = DEFAULT_RUNTIME_SECONDS) -> int:
     finally:
         if database_created:
             try:
-                drop_test_database(app_module, database_name)
+                drop_test_database(settings, database_name)
                 print(f"Dropped isolated test database '{database_name}'.")
             except Exception as error:
                 print(f"Failed to drop isolated test database: {error}", file=sys.stderr)
