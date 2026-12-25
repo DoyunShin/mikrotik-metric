@@ -3,7 +3,9 @@ import sys
 import os
 import re
 import ipaddress
+import threading
 import geoip2.database
+from geoip2.errors import AddressNotFoundError
 from datetime import datetime
 from clickhouse_driver import Client
 from hashlib import sha256
@@ -11,7 +13,6 @@ from functools import lru_cache
 import requests
 import urllib3
 import roul
-import roul.ip
 import roul.asn
 import roul.thread
 
@@ -56,21 +57,60 @@ COUNTRY_DB_PATH = os.path.join(GEOIP_DB_DIR, 'GeoLite2-Country.mmdb')
 CITY_DB_PATH = os.path.join(GEOIP_DB_DIR, 'GeoLite2-City.mmdb')
 roul.asn.UA = os.getenv('UA', 'MikrotikTrafficScraper - yourmail@orgdomain.net')
 
-country_reader: geoip2.database.Reader
-city_reader: geoip2.database.Reader
+country_reader: geoip2.database.Reader | None = None
+city_reader: geoip2.database.Reader | None = None
+geo_lock = threading.Lock()
+asn_names = roul.asn.ASNS
+asn_table = roul.asn.TABLE_IPV4
 
-def load_geoip_db():
+
+def load_geoip_db() -> None:
     global country_reader, city_reader
+    country = geoip2.database.Reader(COUNTRY_DB_PATH)
     try:
-        country_reader = geoip2.database.Reader(COUNTRY_DB_PATH)
-    except FileNotFoundError:
-        print(f"Error: Country database file not found at '{COUNTRY_DB_PATH}'.", file=sys.stderr)
-        sys.exit(1)
+        city = geoip2.database.Reader(CITY_DB_PATH)
+    except Exception:
+        country.close()
+        raise
+
+    with geo_lock:
+        previous = (country_reader, city_reader)
+        country_reader, city_reader = country, city
+        get_geo_info_from_ip.cache_clear()
+    for reader in previous:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception as exc:
+                print(f"Error closing replaced GeoIP reader: {exc}", file=sys.stderr)
+
+
+def update_asn() -> None:
+    global asn_names, asn_table
+    # Keep lookups on the last complete snapshot during the network download.
+    previous = (roul.asn.ASNS, roul.asn.TABLE_IPV4, roul.asn.TABLE_IPV6, roul.asn.UPDATED_AT)
     try:
-        city_reader = geoip2.database.Reader(CITY_DB_PATH)
-    except FileNotFoundError:
-        print(f"Error: City database file not found at '{CITY_DB_PATH}'.", file=sys.stderr)
-        sys.exit(1)
+        roul.asn.update()
+        root = roul.asn.TABLE_IPV4.root
+        if not roul.asn.ASNS or (root.left is None and root.right is None and root.data == -1):
+            raise RuntimeError("Empty ASN data")
+    except Exception:
+        roul.asn.ASNS, roul.asn.TABLE_IPV4, roul.asn.TABLE_IPV6, roul.asn.UPDATED_AT = previous
+        raise
+    with geo_lock:
+        asn_names, asn_table = roul.asn.ASNS, roul.asn.TABLE_IPV4
+        get_geo_info_from_ip.cache_clear()
+
+
+def refresh_databases() -> None:
+    while True:
+        time.sleep(86400)
+        for refresh in (load_geoip_db, update_asn):
+            try:
+                refresh()
+            except Exception as exc:
+                print(f"Error refreshing {refresh.__name__}: {exc}", file=sys.stderr)
+
 
 class InvalidConnection(ValueError):
     """A router record cannot be represented by the table schema."""
@@ -121,75 +161,31 @@ def is_ip_private(ip_str: str) -> bool:
     except ValueError:
         return False
 
+
 @lru_cache(maxsize=16384)
-def get_geo_info_from_ip(ipaddr: str):
-    if not roul.ip.is_valid(ipaddr):
-        raise ValueError(f"Invalid IP address: {ipaddr}")
-    
+def get_geo_info_from_ip(ipaddr: str) -> dict[str, str | int | float]:
     try:
-        this_city_reader = city_reader.city(ipaddr)
-    except Exception:
-        this_city_reader = None
-    
-    try:
-        if this_city_reader:
-            iso_code = this_city_reader.registered_country.iso_code
-            full_name = this_city_reader.registered_country.name
-        else:
-            iso_code = ""
-            full_name = ""
-    except Exception as e:
-        print(f"Error fetching country info for {ipaddr}: {e}", file=sys.stderr)
-        iso_code = ""
-        full_name = ""
+        city = city_reader.city(ipaddr)
+    except AddressNotFoundError:
+        city = None
 
     try:
-        asn = roul.asn.search_asn_as_ip(ipaddr)
-        asn_name = roul.asn.search_asn_name(asn)
-    except Exception:
+        asn = asn_table.search_best(ipaddr)
+        asn_name = asn_names[asn]
+    except (ValueError, KeyError):
         asn = 0
         asn_name = ""
 
-    try:
-        if this_city_reader:
-            latitude = this_city_reader.location.latitude
-            longitude = this_city_reader.location.longitude
-        else:
-            latitude = 0.0
-            longitude = 0.0
-    except Exception as e:
-        print(f"Error fetching location info for {ipaddr}: {e}", file=sys.stderr)
-        latitude = 0.0
-        longitude = 0.0
-
-    try:
-        if this_city_reader:
-            city_name = this_city_reader.city.name
-        else:
-            city_name = ""
-    except Exception as e:
-        print(f"Error fetching city info for {ipaddr}: {e}", file=sys.stderr)
-        city_name = ""
-    
-    iso_code = "" if not iso_code else str(iso_code)[:2]
-    full_name = "" if not full_name else full_name
-    asn = 0 if not asn else asn
-    asn_name = "" if not asn_name else asn_name
-    latitude = 0.0 if not latitude else latitude
-    longitude = 0.0 if not longitude else longitude
-    city_name = "" if not city_name else city_name
-
-    data: dict[str, str | int | float] = {
+    return {
         "asn": asn,
-        "asn_name": asn_name,
-        "country": iso_code,
-        "country_name": full_name,
-        "city": city_name,
-        "latitude": int(latitude * 1000),
-        "longitude": int(longitude * 1000)
+        "asn_name": asn_name or "",
+        "country": (city.registered_country.iso_code or "")[:2] if city else "",
+        "country_name": (city.registered_country.name or "") if city else "",
+        "city": (city.city.name or "") if city else "",
+        "latitude": int((city.location.latitude or 0) * 1000) if city else 0,
+        "longitude": int((city.location.longitude or 0) * 1000) if city else 0,
     }
 
-    return data
 
 def build_records(conn: dict, current_time: datetime) -> tuple[tuple, tuple]:
     if not isinstance(conn, dict):
@@ -229,10 +225,11 @@ def build_records(conn: dict, current_time: datetime) -> tuple[tuple, tuple]:
     # Determine if connection is strictly private (both ends are private)
     is_private = 1 if (is_ip_private(src_ip) and is_ip_private(dst_ip)) else 0
 
-    src_geo_info = get_geo_info_from_ip(src_ip)
-    dst_geo_info = get_geo_info_from_ip(dst_ip)
-    reply_src_geo_info = get_geo_info_from_ip(reply_src_ip)
-    reply_dst_geo_info = get_geo_info_from_ip(reply_dst_ip)
+    with geo_lock:
+        src_geo_info = get_geo_info_from_ip(src_ip)
+        dst_geo_info = get_geo_info_from_ip(dst_ip)
+        reply_src_geo_info = get_geo_info_from_ip(reply_src_ip)
+        reply_dst_geo_info = get_geo_info_from_ip(reply_dst_ip)
 
     return (
         (
@@ -358,7 +355,7 @@ def collect_and_push_metrics(retry: bool = False) -> None:
         print(f"[{time.ctime()}] An unexpected error occurred: {e}", file=sys.stderr)
 
 
-def main():
+def main() -> None:
     print("MikroTik to ClickHouse data pusher started.")
 
     # Check clickhouse connection & Create DB if needed
@@ -382,12 +379,13 @@ def main():
         print(f"Error initializing ClickHouse: {e}", file=sys.stderr)
         sys.exit(1)
     
-    roul.thread.start("update_bgptools", 86400, roul.asn.update)
-    roul.thread.start("update_geoip2", 86400, load_geoip_db)
+    try:
+        load_geoip_db()
+        update_asn()
+    except Exception as exc:
+        sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
 
-    while roul.asn.UPDATED_AT == 0:
-        time.sleep(1)
-
+    threading.Thread(target=refresh_databases, daemon=True).start()
     roul.thread.start("scrape_and_push", SCRAPE_INTERVAL, collect_and_push_metrics)
 
     while True:

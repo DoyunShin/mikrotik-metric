@@ -47,9 +47,9 @@ class CollectorTests(unittest.TestCase):
         self.client = self.enterContext(patch.object(app, "Client")).return_value
         session = self.enterContext(patch.object(app.requests, "Session")).return_value
         self.response = session.get.return_value
-        self.enterContext(patch.object(app, "country_reader", Mock(), create=True))
-        self.enterContext(patch.object(app, "city_reader", Mock(), create=True))
-        app.city_reader.city.return_value = None
+        self.enterContext(patch.object(app, "country_reader", Mock()))
+        self.enterContext(patch.object(app, "city_reader", Mock()))
+        app.city_reader.city.side_effect = app.AddressNotFoundError("No match")
         app.get_geo_info_from_ip.cache_clear()
         self.addCleanup(app.get_geo_info_from_ip.cache_clear)
 
@@ -94,3 +94,64 @@ class CollectorTests(unittest.TestCase):
         app.collect_and_push_metrics()
         self.assertIn("insert failed", self.errors.getvalue())
         self.assertNotIn("Skipped", self.errors.getvalue())
+
+    def test_initialization_failure_stops_collection(self) -> None:
+        for failure in ("load_geoip_db", "update_asn"):
+            with self.subTest(failure=failure), patch.object(app.roul.thread, "start") as start, \
+                    patch.object(app, "load_geoip_db"), patch.object(app, "update_asn"):
+                getattr(app, failure).side_effect = RuntimeError("unavailable")
+                with self.assertRaisesRegex(SystemExit, "unavailable"):
+                    app.main()
+                start.assert_not_called()
+
+    def test_reader_failure_is_reported(self) -> None:
+        self.response.json.return_value = [CONNECTION]
+        app.city_reader.city.side_effect = RuntimeError("reader failure")
+        app.collect_and_push_metrics()
+        self.client.execute.assert_not_called()
+        self.assertIn("reader failure", self.errors.getvalue())
+
+    def test_geoip_refresh(self) -> None:
+        old = app.country_reader, app.city_reader
+        app.get_geo_info_from_ip("1.1.1.1")
+        partial = Mock()
+        with patch.object(app.geoip2.database, "Reader", side_effect=[partial, OSError()]):
+            with self.assertRaises(OSError):
+                app.load_geoip_db()
+        partial.close.assert_called_once()
+        self.assertEqual((app.country_reader, app.city_reader), old)
+        self.assertEqual(app.get_geo_info_from_ip.cache_info().currsize, 1)
+        with patch.object(app.geoip2.database, "Reader", side_effect=[Mock(), Mock()]):
+            app.load_geoip_db()
+        for reader in old:
+            reader.close.assert_called_once()
+        self.assertEqual(app.get_geo_info_from_ip.cache_info().currsize, 0)
+
+    def test_asn_refresh(self) -> None:
+        ip = "1.1.1.1"
+        self.enterContext(patch.object(app, "asn_names", {}))
+        self.enterContext(patch.object(app, "asn_table", app.asn_table))
+        self.enterContext(patch.object(app.roul.asn, "update"))
+        table = app.roul.ip.radix.RadixTree(bit_length=32)
+        self.enterContext(patch.object(app.roul.asn, "TABLE_IPV4", table))
+        self.enterContext(patch.object(app.roul.asn, "ASNS", {123: "Example"}))
+        self.assertEqual(app.get_geo_info_from_ip(ip)["asn"], 0)
+        table.add("1.1.1.0/24", 123)
+        app.update_asn()
+        self.assertEqual(app.get_geo_info_from_ip(ip)["asn"], 123)
+        previous = (app.roul.asn.TABLE_IPV6, app.roul.asn.UPDATED_AT)
+
+        def publish_empty_data() -> None:
+            app.roul.asn.ASNS = {}
+            app.roul.asn.TABLE_IPV4 = app.roul.ip.radix.RadixTree(bit_length=32)
+            app.roul.asn.TABLE_IPV6 = None
+            app.roul.asn.UPDATED_AT = 42
+
+        app.roul.asn.update.side_effect = publish_empty_data
+        with self.assertRaises(RuntimeError):
+            app.update_asn()
+        self.assertIs(app.roul.asn.TABLE_IPV4, table)
+        self.assertEqual(app.roul.asn.ASNS, {123: "Example"})
+        self.assertEqual((app.roul.asn.TABLE_IPV6, app.roul.asn.UPDATED_AT), previous)
+        self.assertEqual(app.get_geo_info_from_ip.cache_info().currsize, 1)
+        self.assertEqual(app.get_geo_info_from_ip("1.1.1.2")["asn"], 123)
