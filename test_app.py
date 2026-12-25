@@ -4,6 +4,23 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest.mock import Mock, patch
+
+import app
+
+
+CONNECTION = {
+    "src-address": "10.0.0.1:1234",
+    "dst-address": "1.1.1.1",
+    "dst-port": "443",
+    "reply-src-address": "1.1.1.1:443",
+    "reply-dst-address": "10.0.0.1:1234",
+    "orig-bytes": "10",
+    "repl-bytes": "20",
+    "timeout": "1h2m3s",
+}
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -21,3 +38,59 @@ class ConfigurationTests(unittest.TestCase):
                 cwd=directory, env=env, check=True, capture_output=True, text=True,
             )
             self.assertEqual(result.stdout.strip(), "clickhouse 9010")
+
+
+class CollectorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.errors = self.enterContext(redirect_stderr(StringIO()))
+        self.enterContext(redirect_stdout(StringIO()))
+        self.client = self.enterContext(patch.object(app, "Client")).return_value
+        session = self.enterContext(patch.object(app.requests, "Session")).return_value
+        self.response = session.get.return_value
+        self.enterContext(patch.object(app, "country_reader", Mock(), create=True))
+        self.enterContext(patch.object(app, "city_reader", Mock(), create=True))
+        app.city_reader.city.return_value = None
+        app.get_geo_info_from_ip.cache_clear()
+        self.addCleanup(app.get_geo_info_from_ip.cache_clear)
+
+    def test_batch(self) -> None:
+        invalid = dict(CONNECTION, **{"orig-bytes": ""})
+        for batch, count in [
+            ([CONNECTION, CONNECTION], 4),
+            ([CONNECTION, invalid, CONNECTION], 4),
+            ([invalid] * 3, 0),
+            ([], 0),
+        ]:
+            with self.subTest(count=count, size=len(batch)):
+                self.response.json.return_value = batch
+                self.client.reset_mock()
+                app.collect_and_push_metrics()
+                if count:
+                    self.client.execute.assert_called_once()
+                    rows = self.client.execute.call_args.args[1]
+                    self.assertEqual(len(rows), count)
+                    self.assertEqual([row[7] for row in rows], [10, 20, 10, 20])
+                    self.assertEqual(rows[0][3:6], (1234, "1.1.1.1", 443))
+                    self.assertEqual(rows[1][13], 3723)
+                else:
+                    self.client.execute.assert_not_called()
+        self.assertIn("Skipped 3 invalid connections", self.errors.getvalue())
+
+    def test_invalid_fields_do_not_break_adjacent_records(self) -> None:
+        for field, value in [
+            ("reply-dst-address", "unknown"), ("src-address", "10.0.0.1:bad"),
+            ("dst-port", "65536"), ("timeout", "1:bad"), ("protocol", None),
+            ("orig-packets", -1), ("repl-rate", 2**64), ("orig-bytes", None),
+        ]:
+            with self.subTest(field=field):
+                self.client.reset_mock()
+                self.response.json.return_value = [dict(CONNECTION, **{field: value}), CONNECTION]
+                app.collect_and_push_metrics()
+                self.assertEqual(len(self.client.execute.call_args.args[1]), 2)
+
+    def test_insert_failure_is_reported(self) -> None:
+        self.response.json.return_value = [CONNECTION]
+        self.client.execute.side_effect = RuntimeError("insert failed")
+        app.collect_and_push_metrics()
+        self.assertIn("insert failed", self.errors.getvalue())
+        self.assertNotIn("Skipped", self.errors.getvalue())
