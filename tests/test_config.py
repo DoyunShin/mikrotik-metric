@@ -17,6 +17,12 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(settings.clickhouse_host, "clickhouse")
             self.assertEqual(settings.clickhouse_port, 9010)
 
+    def test_invalid_scrape_interval(self) -> None:
+        for value in ["0", "-1", str(2 ** 32)]:
+            with self.subTest(interval=value), patch("src.config._load_dotenv"), patch.dict(os.environ, {"SCRAPE_INTERVAL": value}, clear=True):
+                with self.assertRaisesRegex(ValueError, "SCRAPE_INTERVAL"):
+                    load_settings()
+
     def test_maxmind_credentials_from_dotenv_are_private(self) -> None:
         with TemporaryDirectory() as directory, chdir(directory), patch.dict(os.environ, {}, clear=True):
             Path(".env").write_text("MAXMIND_ACCOUNT_ID=123\nMAXMIND_LICENSE_KEY=test-key\n", encoding="utf-8")

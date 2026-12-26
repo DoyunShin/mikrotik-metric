@@ -11,7 +11,7 @@ from src.config import Settings, load_settings
 
 APP_PATH = Path(__file__).with_name("app.py")
 DEFAULT_RUNTIME_SECONDS = 150
-TEST_TABLE = "mikrotik_connections"
+TEST_TABLE = "connection_metrics"
 
 
 def generate_test_database_name() -> str:
@@ -22,7 +22,6 @@ def generate_test_database_name() -> str:
 def load_test_settings(database_name: str) -> Settings:
     """Select the isolated database before reading the environment."""
     os.environ["CLICKHOUSE_DB"] = database_name
-    os.environ["CLICKHOUSE_TABLE"] = TEST_TABLE
     return load_settings()
 
 
@@ -54,7 +53,7 @@ def run_application(database_name: str, runtime_seconds: int) -> None:
     """Run the collector temporarily with the isolated database selected."""
     child_environment = os.environ.copy()
     child_environment["CLICKHOUSE_DB"] = database_name
-    child_environment["CLICKHOUSE_TABLE"] = TEST_TABLE
+    child_environment.pop("CLICKHOUSE_TABLE", None)
     process = subprocess.Popen([sys.executable, str(APP_PATH)], env=child_environment)
     try:
         try:
