@@ -2,11 +2,14 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
 class Settings:
-    api_base_url: str
+    router_host: str
+    api_mode: str
+    api_port: int
     api_user: str
     api_password: str = field(repr=False)
     verify_ssl: bool
@@ -47,6 +50,36 @@ def _maxmind_credentials() -> tuple[str, str] | None:
     return account_id, license_key
 
 
+def _router_endpoint(mode: str) -> tuple[str, int]:
+    ports = {"rest": 443, "api": 8728, "api-ssl": 8729}
+    if mode not in ports:
+        raise ValueError("MIKROTIK_API_MODE must be rest, api or api-ssl")
+    address = os.getenv("MIKROTIK_ROUTER_IP", "192.168.90.1").strip()
+    if address.count(":") > 1 and not address.startswith("["):
+        address = f"[{address}]"
+    endpoint = urlsplit(f"//{address}")
+    if not endpoint.hostname or endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment:
+        raise ValueError("MIKROTIK_ROUTER_IP must be a router hostname or IP address")
+    override = os.getenv("MIKROTIK_API_PORT", "").strip()
+    port = int(override) if override else endpoint.port
+    if port is None:
+        port = ports[mode]
+    if not 1 <= port <= 65535:
+        raise ValueError("MIKROTIK_API_PORT must be between 1 and 65535")
+    return endpoint.hostname, port
+
+
+def _verify_ssl(mode: str) -> bool:
+    value = os.getenv("MIKROTIK_VERIFY_SSL", "").strip().lower()
+    if not value:
+        return mode == "api-ssl"
+    if value in ("true", "1", "t"):
+        return True
+    if value in ("false", "0", "f"):
+        return False
+    raise ValueError("MIKROTIK_VERIFY_SSL must be true or false")
+
+
 def load_settings() -> Settings:
     """Read collector configuration from the environment and optional .env file.
 
@@ -54,12 +87,15 @@ def load_settings() -> Settings:
         Settings with runtime environment values taking precedence.
     """
     _load_dotenv()
-    router_ip = os.getenv("MIKROTIK_ROUTER_IP", "192.168.90.1")
+    mode = os.getenv("MIKROTIK_API_MODE", "").strip().lower() or "rest"
+    host, port = _router_endpoint(mode)
     return Settings(
-        api_base_url=f"https://{router_ip}/rest",
+        router_host=host,
+        api_mode=mode,
+        api_port=port,
         api_user=os.getenv("MIKROTIK_API_USER", "api_user"),
         api_password=os.getenv("MIKROTIK_API_PASSWORD", "your_password"),
-        verify_ssl=os.getenv("MIKROTIK_VERIFY_SSL", "False").lower() in ("true", "1", "t"),
+        verify_ssl=_verify_ssl(mode),
         scrape_interval=int(os.getenv("SCRAPE_INTERVAL", "10")),
         clickhouse_host=os.getenv("CLICKHOUSE_HOST", "localhost"),
         clickhouse_port=int(os.getenv("CLICKHOUSE_PORT", "9000")),

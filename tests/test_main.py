@@ -12,6 +12,7 @@ class StartupTests(unittest.TestCase):
         self.enterContext(patch.object(main, "load_settings"))
         self.enterContext(patch.object(main, "initialize_database"))
         self.geoip = self.enterContext(patch.object(main, "GeoIP")).return_value
+        self.client = self.enterContext(patch.object(main, "create_client")).return_value
         self.start = self.enterContext(patch.object(main.roul.thread, "start"))
 
     def test_initialization_failure_stops_collection(self) -> None:
@@ -28,10 +29,12 @@ class StartupTests(unittest.TestCase):
         self.start.return_value = False
         with self.assertRaisesRegex(SystemExit, "scheduler"):
             main.main()
+        self.client.close.assert_called_once()
 
     def test_shutdown_stops_collection_and_closes_readers(self) -> None:
         self.geoip.refresh_databases.side_effect = KeyboardInterrupt
         with patch.object(main.roul.thread, "stop") as stop, self.assertRaises(KeyboardInterrupt):
             main.main()
         stop.assert_called_once_with("scrape_and_push")
+        self.client.close.assert_called_once()
         self.geoip.close.assert_called_once()
