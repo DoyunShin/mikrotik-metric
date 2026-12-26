@@ -4,8 +4,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import Mock, patch
 
-from geoip2.errors import AddressNotFoundError
-
 from src import clickhouse, collector
 from src.config import load_settings
 from src.geoip import GeoIP
@@ -34,7 +32,7 @@ class CollectorTests(unittest.TestCase):
         self.response = session.get.return_value
         self.geoip = GeoIP(self.settings.geoip_db_dir, self.settings.user_agent)
         self.geoip.city_reader = Mock()
-        self.geoip.city_reader.city.side_effect = AddressNotFoundError("No match")
+        self.geoip.city_reader.lookup.return_value = None
 
     def test_batch(self) -> None:
         invalid = dict(CONNECTION, **{"orig-bytes": ""})
@@ -80,7 +78,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_reader_failure_is_reported(self) -> None:
         self.response.json.return_value = [CONNECTION]
-        self.geoip.city_reader.city.side_effect = RuntimeError("reader failure")
+        self.geoip.city_reader.lookup.side_effect = RuntimeError("reader failure")
         collector.collect_and_push_metrics(self.settings, self.geoip)
         self.client.execute.assert_not_called()
         self.assertIn("reader failure", self.errors.getvalue())

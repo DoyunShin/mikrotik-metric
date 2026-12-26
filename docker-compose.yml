@@ -36,10 +36,10 @@ services:
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD}
       - CLICKHOUSE_DB=${CLICKHOUSE_DB}
       - CLICKHOUSE_TABLE=${CLICKHOUSE_TABLE}
-      - GEOIP_DB_DIR=/app
+      - GEOIP_DB_DIR=/data/geoip
+      - MAXMIND_ACCOUNT_ID=${MAXMIND_ACCOUNT_ID:-}
+      - MAXMIND_LICENSE_KEY=${MAXMIND_LICENSE_KEY:-}
       - UA=${UA}
     volumes:
-      # Mount GeoIP database files if they exist locally
-      - ./GeoLite2-Country.mmdb:/app/GeoLite2-Country.mmdb:ro
-      - ./GeoLite2-City.mmdb:/app/GeoLite2-City.mmdb:ro
+      - ./geoip:/data/geoip
     restart: unless-stopped

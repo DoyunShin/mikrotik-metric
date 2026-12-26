@@ -4,69 +4,65 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-import geoip2.database
 import roul.asn
-from geoip2.errors import AddressNotFoundError
+import roul.geolite
 
 
 class GeoIP:
-    """Keep GeoIP readers and ASN data consistent across a connection's lookups."""
+    """Keep the GeoIP reader and ASN data consistent across a connection's lookups."""
 
-    def __init__(self, directory: Path, user_agent: str) -> None:
+    def __init__(self, directory: Path, user_agent: str, maxmind_auth: tuple[str, str] | None = None) -> None:
         """Set up lookup state.
 
         Args:
-            directory: Directory containing the GeoLite2 databases.
+            directory: Directory containing GeoLite2-City.mmdb.
             user_agent: Contact information for ASN feed requests.
+            maxmind_auth: Optional MaxMind account ID and license key.
         """
         self.directory = directory
         self.user_agent = user_agent
-        self.country_reader: geoip2.database.Reader | None = None
-        self.city_reader: geoip2.database.Reader | None = None
+        self._maxmind_auth = maxmind_auth
+        self.city_reader: roul.geolite.Database | None = None
         self.asn_names = roul.asn.ASNS
         self.asn_table = roul.asn.TABLE_IPV4
         self._lock = threading.Lock()
         self._cached_lookup = lru_cache(maxsize=16384)(self._lookup)
 
     def load_geoip_db(self) -> None:
-        """Replace both readers after opening both databases successfully.
+        """Open the City database before replacing the current reader.
 
         Returns:
-            None. Replaced readers are closed after the swap.
+            None. Failed loads keep the previous reader and cache.
         """
-        country = geoip2.database.Reader(self.directory / "GeoLite2-Country.mmdb")
-        try:
-            city = geoip2.database.Reader(self.directory / "GeoLite2-City.mmdb")
-        except Exception:
-            country.close()
-            raise
-
-        with self._lock:
-            previous = (self.country_reader, self.city_reader)
-            self.country_reader, self.city_reader = country, city
-            self._cached_lookup.cache_clear()
-        self._close_readers(*previous)
+        path = self.directory / "GeoLite2-City.mmdb"
+        if self._maxmind_auth:
+            account_id, license_key = self._maxmind_auth
+            # load checks immediately. Stop its daily worker so our refresh owns cache invalidation.
+            updater = roul.geolite.load(
+                path, edition="GeoLite2-City", account_id=account_id, license_key=license_key
+            )
+            updater.close()
+        reader = roul.geolite.load(path, edition="GeoLite2-City")
+        self._replace_reader(reader)
 
     def close(self) -> None:
-        """Release the active readers and cached lookup results.
+        """Release the active reader and cached lookup results.
 
         Returns:
             None. Repeated calls are safe.
         """
-        with self._lock:
-            previous = (self.country_reader, self.city_reader)
-            self.country_reader = self.city_reader = None
-            self._cached_lookup.cache_clear()
-        self._close_readers(*previous)
+        self._replace_reader(None)
 
-    @staticmethod
-    def _close_readers(*readers: geoip2.database.Reader | None) -> None:
-        for reader in readers:
-            if reader is not None:
-                try:
-                    reader.close()
-                except Exception as exc:
-                    print(f"Error closing GeoIP reader: {exc}", file=sys.stderr)
+    def _replace_reader(self, reader: roul.geolite.Database | None) -> None:
+        with self._lock:
+            previous = self.city_reader
+            self.city_reader = reader
+            self._cached_lookup.cache_clear()
+        if previous is not None:
+            try:
+                previous.close()
+            except Exception as exc:
+                print(f"Error closing GeoIP reader: {exc}", file=sys.stderr)
 
     def update_asn(self) -> None:
         """Publish the validated ASN feed to the collector.
@@ -108,11 +104,10 @@ class GeoIP:
 
     def _lookup(self, ipaddr: str) -> dict[str, str | int | float]:
         if self.city_reader is None:
-            raise RuntimeError("GeoIP databases have not been loaded")
-        try:
-            city = self.city_reader.city(ipaddr)
-        except AddressNotFoundError:
-            city = None
+            raise RuntimeError("GeoIP database has not been loaded")
+        record = self.city_reader.lookup(ipaddr) or {}
+        country = record.get("registered_country", {})
+        location = record.get("location", {})
 
         try:
             asn = self.asn_table.search_best(ipaddr)
@@ -124,9 +119,9 @@ class GeoIP:
         return {
             "asn": asn,
             "asn_name": asn_name or "",
-            "country": (city.registered_country.iso_code or "")[:2] if city else "",
-            "country_name": (city.registered_country.name or "") if city else "",
-            "city": (city.city.name or "") if city else "",
-            "latitude": int((city.location.latitude or 0) * 1000) if city else 0,
-            "longitude": int((city.location.longitude or 0) * 1000) if city else 0,
+            "country": (country.get("iso_code") or "")[:2],
+            "country_name": country.get("names", {}).get("en") or "",
+            "city": record.get("city", {}).get("names", {}).get("en") or "",
+            "latitude": int((location.get("latitude") or 0) * 1000),
+            "longitude": int((location.get("longitude") or 0) * 1000),
         }

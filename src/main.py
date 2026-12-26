@@ -15,7 +15,10 @@ def main() -> None:
     Returns:
         None. The collector runs until interrupted.
     """
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        sys.exit(f"Invalid configuration: {exc}")
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     print("MikroTik to ClickHouse data pusher started.")
     try:
@@ -24,7 +27,7 @@ def main() -> None:
         print(f"Error initializing ClickHouse: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    geoip = GeoIP(settings.geoip_db_dir, settings.user_agent)
+    geoip = GeoIP(settings.geoip_db_dir, settings.user_agent, settings.maxmind_auth)
     try:
         try:
             geoip.load_geoip_db()

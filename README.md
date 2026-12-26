@@ -17,8 +17,18 @@ and one for the reply. Invalid connections are skipped and counted in the log.
 
 3. Edit `.env`. Replace the example credentials and set `UA` to a user agent
    with your contact information for the BGP.tools feeds.
-4. Place `GeoLite2-Country.mmdb` and `GeoLite2-City.mmdb` in the repository
-   root. Compose mounts both files read-only under `/app`.
+4. Choose how to provide the GeoLite2 City database.
+
+   - **Automatic download** — Set both `MAXMIND_ACCOUNT_ID` and
+     `MAXMIND_LICENSE_KEY` in `.env`. The first run downloads a missing
+     database. Leave the file in place between runs.
+   - **Manual installation** — Leave both values empty and place
+     `GeoLite2-City.mmdb` in `./geoip/` before starting. If upgrading from
+     the single-file Compose mount, move the file from the repository root
+     into this directory.
+
+   Compose mounts `./geoip` at `/data/geoip` with write access for atomic
+   updates. The City database provides registered country, city, and coordinates.
 5. Start the services and check the collector log.
 
    ```sh
@@ -27,10 +37,11 @@ and one for the reply. Invalid connections are skipped and counted in the log.
    ```
 
 The collector creates the configured database and table if needed. Collection
-starts after both GeoIP files and the ASN data load successfully. Every 24 hours
-the collector reopens the local files and downloads fresh ASN data. Each
-successful refresh clears the lookup cache. A failed refresh keeps the previous
-data for that source.
+starts after the City database and ASN data load successfully. At startup and
+every 24 hours, the collector checks MaxMind for updates when credentials are
+configured, then opens the local database. A failed download can use an existing
+valid file. Without a usable file, startup fails. ASN data comes from BGP.tools
+on the same schedule. Each successful refresh clears the lookup cache.
 
 ## Configuration
 
@@ -47,7 +58,8 @@ and `requirements.txt`.
 | `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` | Native ClickHouse endpoint. Compose uses `clickhouse:9000` inside the app container. |
 | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | ClickHouse credentials |
 | `CLICKHOUSE_DB`, `CLICKHOUSE_TABLE` | Target database and table. The example uses `mikrotik_traffic.mikrotik_connections`. |
-| `GEOIP_DB_DIR` | Directory containing both GeoLite2 files for local runs |
+| `GEOIP_DB_DIR` | Directory containing `GeoLite2-City.mmdb` for local runs |
+| `MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY` | Optional numeric account ID and license key. Supplying only one prevents startup. |
 | `UA` | User agent for ASN downloads |
 
 Compose stores ClickHouse data in `./clickhouse_data` and publishes the native
@@ -56,7 +68,7 @@ port (9000 by default) and HTTP port 8123. Restrict access to trusted clients.
 ## Local development
 
 From the repository root, create a Python 3.13 environment and install the
-dependencies, including `roul>=0.2.0`.
+dependencies, including `roul>=0.3.0`.
 
 ```sh
 uv venv --python 3.13
@@ -65,8 +77,8 @@ uv pip install -r requirements.txt
 ```
 
 The unit tests use mocks and require no running router or database. To collect
-live data, configure the router, local GeoIP files, and a reachable ClickHouse
-server, then run `.venv/bin/python app.py`.
+live data, configure the router, a reachable ClickHouse server, and either a
+local City database or MaxMind credentials. Then run `.venv/bin/python app.py`.
 
 **Live verification** uses the configured router and ClickHouse server.
 Run `.venv/bin/python verify_setup.py` with an account that can create and drop
@@ -83,7 +95,7 @@ It exits with a nonzero status if verification or cleanup fails.
 | `src/config.py` | Environment loading and typed settings |
 | `src/collector.py` | RouterOS requests, retries, and batch collection |
 | `src/records.py` | Field validation and conversion to directional rows |
-| `src/geoip.py` | GeoIP readers, ASN snapshots, locking, and lookup cache |
+| `src/geoip.py` | GeoIP reader, ASN snapshots, locking, and lookup cache |
 | `src/clickhouse.py` | Client creation, MergeTree schema, and batch inserts |
 | `tests/` | Unit tests by responsibility |
 | `verify_setup.py` | Live verification in an isolated database |
