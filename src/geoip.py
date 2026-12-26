@@ -1,6 +1,8 @@
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -25,7 +27,7 @@ class GeoIP:
         self.city_reader: roul.geolite.Database | None = None
         self.asn_names = roul.asn.ASNS
         self.asn_table = roul.asn.TABLE_IPV4
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cached_lookup = lru_cache(maxsize=16384)(self._lookup)
 
     def load_geoip_db(self) -> None:
@@ -89,6 +91,16 @@ class GeoIP:
                     refresh()
                 except Exception as exc:
                     print(f"Error refreshing {refresh.__name__}: {exc}", file=sys.stderr)
+
+    @contextmanager
+    def hold_snapshot(self) -> Iterator[None]:
+        """Keep all lookups in a poll on the same database versions.
+
+        Yields:
+            None. Reader and ASN replacements wait until the poll is converted.
+        """
+        with self._lock:
+            yield
 
     def lookup_addresses(self, *addresses: str) -> tuple[dict[str, str | int | float], ...]:
         """Look up a connection's addresses against one snapshot.

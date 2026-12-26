@@ -5,6 +5,7 @@
 !src/
 src/*
 !src/*.py
+!src/schema.sql
 !src/mikrotik/
 src/mikrotik/*
 !src/mikrotik/*.py

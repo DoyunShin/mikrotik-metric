@@ -19,7 +19,6 @@ class Settings:
     clickhouse_user: str
     clickhouse_password: str = field(repr=False)
     clickhouse_db: str
-    clickhouse_table: str
     geoip_db_dir: Path
     user_agent: str
     maxmind_auth: tuple[str, str] | None = field(repr=False)
@@ -89,6 +88,9 @@ def load_settings() -> Settings:
     _load_dotenv()
     mode = os.getenv("MIKROTIK_API_MODE", "").strip().lower() or "rest"
     host, port = _router_endpoint(mode)
+    interval = int(os.getenv("SCRAPE_INTERVAL", "10"))
+    if not 1 <= interval < 2 ** 32:
+        raise ValueError("SCRAPE_INTERVAL must be a positive UInt32 number of seconds")
     return Settings(
         router_host=host,
         api_mode=mode,
@@ -96,13 +98,12 @@ def load_settings() -> Settings:
         api_user=os.getenv("MIKROTIK_API_USER", "api_user"),
         api_password=os.getenv("MIKROTIK_API_PASSWORD", "your_password"),
         verify_ssl=_verify_ssl(mode),
-        scrape_interval=int(os.getenv("SCRAPE_INTERVAL", "10")),
+        scrape_interval=interval,
         clickhouse_host=os.getenv("CLICKHOUSE_HOST", "localhost"),
         clickhouse_port=int(os.getenv("CLICKHOUSE_PORT", "9000")),
         clickhouse_user=os.getenv("CLICKHOUSE_USER", "default"),
         clickhouse_password=os.getenv("CLICKHOUSE_PASSWORD", ""),
         clickhouse_db=os.getenv("CLICKHOUSE_DB", "mikro_traffic"),
-        clickhouse_table=os.getenv("CLICKHOUSE_TABLE", "mikrotik_connections"),
         geoip_db_dir=Path(os.getenv("GEOIP_DB_DIR", ".")),
         maxmind_auth=_maxmind_credentials(),
         user_agent=os.getenv("UA", "MikrotikTrafficScraper - yourmail@orgdomain.net"),

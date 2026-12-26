@@ -1,49 +1,8 @@
+from pathlib import Path
+
 from clickhouse_driver import Client
 
 from .config import Settings
-
-
-_CREATE_TABLE = """
-CREATE TABLE IF NOT EXISTS {table} (
-    current_time           DateTime,
-
-    connection_id          FixedString(64),
-
-    src_ip                 IPv4,
-    src_port               UInt16,
-    dst_ip                 IPv4,
-    dst_port               UInt16,
-
-    protocol               LowCardinality(String),
-    bytes                  UInt64,
-    packets                UInt64,
-    rate                   UInt64,
-    fasttrack_bytes        UInt64,
-    fasttrack_packets      UInt64,
-    tcp_state              LowCardinality(String),
-    timeout                UInt32,
-
-    src_asn                UInt32,
-    src_asn_name           LowCardinality(String),
-    src_country            LowCardinality(FixedString(2)),
-    src_country_name       LowCardinality(String),
-    src_city               String,
-    src_latitude           Int32,
-    src_longitude          Int32,
-    dst_asn                UInt32,
-    dst_asn_name           LowCardinality(String),
-    dst_country            LowCardinality(FixedString(2)),
-    dst_country_name       LowCardinality(String),
-    dst_city               String,
-    dst_latitude           Int32,
-    dst_longitude          Int32,
-
-    is_private             UInt8
-)
-ENGINE = MergeTree()
-PARTITION BY toYYYYMM(current_time)
-ORDER BY (current_time, connection_id, src_ip, dst_ip);
-"""
 
 
 def create_client(settings: Settings, database: str | None = None) -> Client:
@@ -81,19 +40,8 @@ def initialize_database(settings: Settings) -> None:
     client.execute(f"CREATE DATABASE IF NOT EXISTS {settings.clickhouse_db}")
     print(f"Database '{settings.clickhouse_db}' verified/created.")
     client = create_client(settings, settings.clickhouse_db)
-    client.execute(_CREATE_TABLE.format(table=settings.clickhouse_table))
+    schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    for statement in schema.split(";"):
+        if statement.strip():
+            client.execute(statement)
     print("Database schema verified.")
-
-
-def insert_records(settings: Settings, records: list[tuple]) -> None:
-    """Insert a batch of connection rows.
-
-    Args:
-        settings: ClickHouse connection and table configuration.
-        records: Rows in table column order.
-
-    Returns:
-        None. Insert errors propagate to the collection cycle.
-    """
-    client = create_client(settings, settings.clickhouse_db)
-    client.execute(f"INSERT INTO {settings.clickhouse_table} VALUES", records)

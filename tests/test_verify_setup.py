@@ -15,7 +15,7 @@ class VerifySetupTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True), patch("src.config._load_dotenv"):
             settings = verify_setup.load_test_settings("mikrotik_verify_test")
         self.assertEqual(settings.clickhouse_db, "mikrotik_verify_test")
-        self.assertEqual(settings.clickhouse_table, "mikrotik_connections")
+        self.assertFalse(hasattr(settings, "clickhouse_table"))
 
     @patch("verify_setup.subprocess.Popen")
     def test_child_receives_same_database(self, popen: Mock) -> None:
@@ -25,7 +25,7 @@ class VerifySetupTest(unittest.TestCase):
         verify_setup.run_application("mikrotik_verify_test", 1)
         child_environment = popen.call_args.kwargs["env"]
         self.assertEqual(child_environment["CLICKHOUSE_DB"], "mikrotik_verify_test")
-        self.assertEqual(child_environment["CLICKHOUSE_TABLE"], "mikrotik_connections")
+        self.assertNotIn("CLICKHOUSE_TABLE", child_environment)
         process.terminate.assert_called_once_with()
         self.assertEqual(process.wait.call_args_list, [call(timeout=1), call(timeout=5)])
 

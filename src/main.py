@@ -9,6 +9,7 @@ from .collector import collect_and_push_metrics
 from .config import load_settings
 from .geoip import GeoIP
 from .mikrotik import create_client
+from .storage import StorageCache
 
 
 def main() -> None:
@@ -38,7 +39,10 @@ def main() -> None:
             sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
 
         with closing(create_client(settings)) as client:
-            if not roul.thread.start("scrape_and_push", settings.scrape_interval, collect_and_push_metrics, settings, geoip, client):
+            storage_cache = StorageCache()
+            if not roul.thread.start(
+                "scrape_and_push", settings.scrape_interval, collect_and_push_metrics, settings, geoip, client, storage_cache
+            ):
                 sys.exit("Failed to start the collector scheduler")
             try:
                 geoip.refresh_databases()

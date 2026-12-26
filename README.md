@@ -2,9 +2,10 @@
 
 This collector polls the RouterOS firewall connection table via REST or the
 native RouterOS API, adds
-GeoIP and ASN data, and writes IPv4 connection snapshots to ClickHouse. Each
-valid connection produces two rows per poll, one for the original direction
-and one for the reply. Invalid connections are skipped and counted in the log.
+GeoIP and ASN data, and writes normalized IPv4 connection snapshots to
+ClickHouse. Connection identity, metrics, and time-versioned IP metadata are
+stored separately. Views expose directional rows and the previous 29-column
+query shape. Invalid connections are skipped and counted in the log.
 
 ## Run with Docker Compose
 
@@ -37,7 +38,7 @@ and one for the reply. Invalid connections are skipped and counted in the log.
    docker compose logs -f app
    ```
 
-The collector creates the configured database and table if needed. Collection
+The collector creates the configured database, tables, and views if needed. Collection
 starts after the City database and ASN data load successfully. At startup and
 every 24 hours, the collector checks MaxMind for updates when credentials are
 configured, then opens the local database. A failed download can use an existing
@@ -91,7 +92,7 @@ and `requirements.txt`.
 | `SCRAPE_INTERVAL` | Positive polling interval in seconds. The example uses 10. |
 | `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` | Native ClickHouse endpoint. Compose uses `clickhouse:9000` inside the app container. |
 | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | ClickHouse credentials |
-| `CLICKHOUSE_DB`, `CLICKHOUSE_TABLE` | Target database and table. The example uses `mikrotik_traffic.mikrotik_connections`. |
+| `CLICKHOUSE_DB` | Target database. The example uses `mikrotik_traffic`. Table and view names are fixed. |
 | `GEOIP_DB_DIR` | Directory containing `GeoLite2-City.mmdb` for local runs |
 | `MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY` | Optional numeric account ID and license key. Supplying only one prevents startup. |
 | `UA` | User agent for ASN downloads |
@@ -129,29 +130,73 @@ It exits with a nonzero status if verification or cleanup fails.
 | `src/config.py` | Environment loading and typed settings |
 | `src/mikrotik/` | REST and native RouterOS clients |
 | `src/collector.py` | Request retries and batch collection |
-| `src/records.py` | Field validation and conversion to directional rows |
+| `src/records.py` | Field validation and conversion to bidirectional snapshots |
 | `src/geoip.py` | GeoIP reader, ASN snapshots, locking, and lookup cache |
-| `src/clickhouse.py` | Client creation, MergeTree schema, and batch inserts |
+| `src/clickhouse.py` | Client creation and database initialization |
+| `src/schema.sql` | Physical tables and query views |
+| `src/storage.py` | Batch inserts and connection and metadata caches |
 | `tests/` | Unit tests by responsibility |
 | `verify_setup.py` | Live verification in an isolated database |
 
+## Storage and views
+
+The physical `connections`, `connection_metrics`, and `ip_metadata` tables keep
+stable connection fields, every polled counter snapshot, and metadata history.
+`connection_metrics` stores one row per connection per poll. Counters use ZSTD.
+Only `timeout` uses Delta before ZSTD. `ip_metadata` records a new row
+only when the metadata for an IP changes. Use one router and one writer per database. Existing tables are neither migrated nor deleted.
+
+| View | Purpose |
+| --- | --- |
+| `v_connections` | One metrics row with its stable connection fields |
+| `v_flows` | Original and reply directions as separate rows |
+| `v_flows_enriched` | Directional rows with metadata valid at collection time |
+| `v_mikrotik_connections` | Previous 29-column query shape for direct queries and existing panels |
+| `v_flow_deltas` | Per-poll counter deltas, average rates, reset and gap flags |
+| `v_flow_deltas_enriched` | Delta rows with historical IP metadata |
+| `v_ip_metadata_latest` | Latest known metadata for each IP |
+
+`bytes` and `packets` in `v_mikrotik_connections` remain cumulative RouterOS
+counters. Summing them across polls counts the same traffic repeatedly. The
+ranking and map panels below use the latest snapshot in the selected range.
+Rates use the values reported by RouterOS. Coordinates are stored as integers
+scaled by 1,000. `connection_id` is a deterministic UUID v5 derived from the
+RouterOS ID, protocol, and original and reply endpoint tuples.
+
+If RouterOS reuses every identity field, the UUID repeats. In the delta
+views, the first observation has zero deltas. A counter decrease sets
+`is_reset` and uses that counter's current value as its delta. A delay over
+1.5 times the configured interval sets `is_gap`. Average rates use actual
+elapsed time. These windows can read history before the selected range.
+
+### Verify the schema and compare compression
+
+Run in the repository root with Docker. Each command uses a disposable
+ClickHouse 26.3 instance without network access or production data.
+
+```sh
+cat src/schema.sql tests/schema.sql | docker run --rm --network none -i --entrypoint clickhouse \
+  clickhouse/clickhouse-server:26.3 local --multiquery --path /tmp/check
+./benchmark.sh rolling
+./benchmark.sh persistent
+```
+
+Both synthetic workloads use 60 polls of 8,893 connections and replace
+1,693 connections per poll. The persistent workload keeps 7,200 connections
+for the full run. The benchmark measures merged metrics parts only. It
+compares ZSTD alone, Delta on timeout, Delta on timeout and counters,
+and the latter with DoubleDelta on timestamps.
+
 ## Grafana dashboard queries
 
-Select the configured database in your ClickHouse data source. Replace
-`mikrotik_connections` if you changed the table name. The queries use Grafana's
-`${__from}` and `${__to}` timestamps in milliseconds.
-
-The [MergeTree schema](src/clickhouse.py) partitions rows by month.
-`bytes` and `packets` are cumulative connection counters. Summing them across
-polls counts the same traffic repeatedly. The ranking and map panels below
-use the latest snapshot in the selected range. Rates use the values reported
-by RouterOS. Coordinates are stored as integers scaled by 1,000.
+Select the configured database in your ClickHouse data source. The queries use
+Grafana's `${__from}` and `${__to}` timestamps in milliseconds.
 
 ### Traffic rate by poll (Time series)
 
 ```sql
 SELECT current_time AS time, sum(rate) AS total_rate
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 GROUP BY current_time
 ORDER BY current_time
@@ -161,10 +206,10 @@ ORDER BY current_time
 
 ```sql
 SELECT src_ip, sum(bytes) AS volume
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time = (
     SELECT maxOrNull(current_time)
-    FROM mikrotik_connections
+    FROM v_mikrotik_connections
     WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 )
 GROUP BY src_ip
@@ -176,10 +221,10 @@ LIMIT 10
 
 ```sql
 SELECT dst_ip, sum(bytes) AS volume
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time = (
     SELECT maxOrNull(current_time)
-    FROM mikrotik_connections
+    FROM v_mikrotik_connections
     WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 )
 GROUP BY dst_ip
@@ -191,10 +236,10 @@ LIMIT 10
 
 ```sql
 SELECT protocol, sum(bytes) AS volume
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time = (
     SELECT maxOrNull(current_time)
-    FROM mikrotik_connections
+    FROM v_mikrotik_connections
     WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 )
 GROUP BY protocol
@@ -205,10 +250,10 @@ ORDER BY volume DESC
 
 ```sql
 SELECT src_latitude / 1000 AS lat, src_longitude / 1000 AS lon, sum(bytes) AS volume
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time = (
     SELECT maxOrNull(current_time)
-    FROM mikrotik_connections
+    FROM v_mikrotik_connections
     WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 )
   AND (src_latitude != 0 OR src_longitude != 0)
@@ -219,10 +264,10 @@ GROUP BY lat, lon
 
 ```sql
 SELECT if(src_asn_name = '', 'Unknown', src_asn_name) AS provider, sum(bytes) AS volume
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time = (
     SELECT maxOrNull(current_time)
-    FROM mikrotik_connections
+    FROM v_mikrotik_connections
     WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 )
 GROUP BY provider
@@ -235,7 +280,7 @@ LIMIT 10
 ```sql
 SELECT current_time, src_ip, src_port, dst_ip, dst_port, protocol,
        src_country_name, formatReadableSize(bytes) AS size, tcp_state
-FROM mikrotik_connections
+FROM v_mikrotik_connections
 WHERE current_time BETWEEN toDateTime(intDiv(${__from}, 1000)) AND toDateTime(intDiv(${__to}, 1000))
 ORDER BY current_time DESC
 LIMIT 100

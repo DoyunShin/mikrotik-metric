@@ -4,6 +4,7 @@ from io import StringIO
 from unittest.mock import patch
 
 from src import main
+from src.storage import StorageCache
 
 
 class StartupTests(unittest.TestCase):
@@ -38,3 +39,9 @@ class StartupTests(unittest.TestCase):
         stop.assert_called_once_with("scrape_and_push")
         self.client.close.assert_called_once()
         self.geoip.close.assert_called_once()
+
+    def test_scheduler_reuses_one_storage_cache(self) -> None:
+        self.geoip.refresh_databases.side_effect = KeyboardInterrupt
+        with patch.object(main.roul.thread, "stop"), self.assertRaises(KeyboardInterrupt):
+            main.main()
+        self.assertIsInstance(self.start.call_args.args[-1], StorageCache)
