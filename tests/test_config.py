@@ -33,3 +33,28 @@ class ConfigurationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "MAXMIND_ACCOUNT_ID") as error:
                         load_settings()
                     self.assertNotIn("test-key", str(error.exception))
+
+    def test_router_modes_and_defaults(self) -> None:
+        for mode, port, verify in [("", 443, False), ("rest", 443, False), ("api", 8728, False), ("api-ssl", 8729, True)]:
+            with self.subTest(mode=mode), patch("src.config._load_dotenv"), patch.dict(os.environ, {}, clear=True):
+                os.environ.update(MIKROTIK_API_MODE=mode, MIKROTIK_API_PORT="", MIKROTIK_VERIFY_SSL="")
+                settings = load_settings()
+                self.assertEqual(settings.api_mode, mode or "rest")
+                self.assertEqual(settings.api_port, port)
+                self.assertEqual(settings.verify_ssl, verify)
+
+    def test_router_port_override(self) -> None:
+        with patch("src.config._load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            os.environ["MIKROTIK_ROUTER_IP"] = "router.example.com:8443"
+            self.assertEqual(load_settings().api_port, 8443)
+            os.environ.update(MIKROTIK_API_MODE="api-ssl", MIKROTIK_API_PORT="18729", MIKROTIK_VERIFY_SSL="false")
+            settings = load_settings()
+            self.assertEqual((settings.router_host, settings.api_port), ("router.example.com", 18729))
+            self.assertFalse(settings.verify_ssl)
+
+    def test_invalid_router_options(self) -> None:
+        for key, value in [("MODE", "tcp"), ("PORT", "0"), ("PORT", "65536"), ("PORT", "invalid")]:
+            with self.subTest(value=value), patch("src.config._load_dotenv"), patch.dict(os.environ, {}, clear=True):
+                os.environ[f"MIKROTIK_API_{key}"] = value
+                with self.assertRaises(ValueError):
+                    load_settings()

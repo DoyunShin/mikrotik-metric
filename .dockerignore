@@ -5,3 +5,6 @@
 !src/
 src/*
 !src/*.py
+!src/mikrotik/
+src/mikrotik/*
+!src/mikrotik/*.py

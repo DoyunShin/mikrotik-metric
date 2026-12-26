@@ -1,4 +1,5 @@
 import sys
+from contextlib import closing
 
 import roul.thread
 import urllib3
@@ -7,6 +8,7 @@ from .clickhouse import initialize_database
 from .collector import collect_and_push_metrics
 from .config import load_settings
 from .geoip import GeoIP
+from .mikrotik import create_client
 
 
 def main() -> None:
@@ -35,12 +37,13 @@ def main() -> None:
         except Exception as exc:
             sys.exit(f"Error initializing GeoIP or ASN data: {exc}")
 
-        if not roul.thread.start("scrape_and_push", settings.scrape_interval, collect_and_push_metrics, settings, geoip):
-            sys.exit("Failed to start the collector scheduler")
-        try:
-            geoip.refresh_databases()
-        finally:
-            roul.thread.stop("scrape_and_push")
+        with closing(create_client(settings)) as client:
+            if not roul.thread.start("scrape_and_push", settings.scrape_interval, collect_and_push_metrics, settings, geoip, client):
+                sys.exit("Failed to start the collector scheduler")
+            try:
+                geoip.refresh_databases()
+            finally:
+                roul.thread.stop("scrape_and_push")
     finally:
         geoip.close()
 

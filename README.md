@@ -1,14 +1,15 @@
 # MikroTik Metric Collector
 
-This collector polls the RouterOS firewall connection table over HTTPS, adds
+This collector polls the RouterOS firewall connection table via REST or the
+native RouterOS API, adds
 GeoIP and ASN data, and writes IPv4 connection snapshots to ClickHouse. Each
 valid connection produces two rows per poll, one for the original direction
 and one for the reply. Invalid connections are skipped and counted in the log.
 
 ## Run with Docker Compose
 
-1. Enable the RouterOS REST API and give the collector account read access to
-   `/rest/ip/firewall/connection`.
+1. Enable the [selected RouterOS service](#routeros-connection) and give the
+   collector account read access to the firewall connection table.
 2. Copy the example configuration if you do not already have a local file.
 
    ```sh
@@ -43,6 +44,37 @@ configured, then opens the local database. A failed download can use an existing
 valid file. Without a usable file, startup fails. ASN data comes from BGP.tools
 on the same schedule. Each successful refresh clears the lookup cache.
 
+## RouterOS connection
+
+Select one transport in `.env`. Existing installations use REST by default.
+
+| `MIKROTIK_API_MODE` | RouterOS service | Default port | Transport |
+| --- | --- | --- | --- |
+| `rest` | `www-ssl` | 443 | HTTPS |
+| `api-ssl` | `api-ssl` | 8729 | Native API over TLS |
+| `api` | `api` | 8728 | Plain TCP, including the password |
+
+For a router with a trusted certificate, use its matching hostname or IP.
+
+```dotenv
+MIKROTIK_ROUTER_IP=router.example.com
+MIKROTIK_API_MODE=api-ssl
+MIKROTIK_API_PORT=8729
+MIKROTIK_VERIFY_SSL=true
+```
+
+An unset or blank `MIKROTIK_VERIFY_SSL` enables verification for `api-ssl`
+and preserves the previous REST default of disabled verification. If your
+existing file contains `MIKROTIK_VERIFY_SSL=false`, change it to `true`
+when switching to a trusted certificate. TLS failures never trigger a fallback
+to plain TCP.
+
+REST reads `/rest/ip/firewall/connection`. The [native API](https://manual.mikrotik.com/docs/developer-guides/api/)
+uses the direct login supported since RouterOS 6.43 and requests the required
+fields from `/ip/firewall/connection/print`. The collector reuses the authenticated
+socket across polls. It discards incomplete replies and retries a lost connection
+once. Both transports use the same ClickHouse schema.
+
 ## Configuration
 
 Runtime environment variables take precedence over `.env`. Keep credentials
@@ -52,8 +84,10 @@ and `requirements.txt`.
 | Setting | Purpose |
 | --- | --- |
 | `MIKROTIK_ROUTER_IP` | Router address without a URL scheme or path |
-| `MIKROTIK_API_USER`, `MIKROTIK_API_PASSWORD` | RouterOS REST credentials |
-| `MIKROTIK_VERIFY_SSL` | Set to `true` to verify the router certificate. The example disables verification. |
+| `MIKROTIK_API_MODE` | `rest` (default), `api-ssl`, or `api` |
+| `MIKROTIK_API_PORT` | Optional port from 1 to 65535. Overrides a port in the router address. |
+| `MIKROTIK_API_USER`, `MIKROTIK_API_PASSWORD` | RouterOS credentials for the selected service |
+| `MIKROTIK_VERIFY_SSL` | Set to `true` to verify the router certificate for HTTPS or API-SSL. |
 | `SCRAPE_INTERVAL` | Positive polling interval in seconds. The example uses 10. |
 | `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` | Native ClickHouse endpoint. Compose uses `clickhouse:9000` inside the app container. |
 | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | ClickHouse credentials |
@@ -93,7 +127,8 @@ It exits with a nonzero status if verification or cleanup fails.
 | `app.py` | Entry point for Docker and local runs |
 | `src/main.py` | Startup, scheduling, and shutdown |
 | `src/config.py` | Environment loading and typed settings |
-| `src/collector.py` | RouterOS requests, retries, and batch collection |
+| `src/mikrotik/` | REST and native RouterOS clients |
+| `src/collector.py` | Request retries and batch collection |
 | `src/records.py` | Field validation and conversion to directional rows |
 | `src/geoip.py` | GeoIP reader, ASN snapshots, locking, and lookup cache |
 | `src/clickhouse.py` | Client creation, MergeTree schema, and batch inserts |
