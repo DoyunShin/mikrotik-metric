@@ -19,6 +19,7 @@ class Settings:
     clickhouse_table: str
     geoip_db_dir: Path
     user_agent: str
+    maxmind_auth: tuple[str, str] | None = field(repr=False)
 
 
 def _load_dotenv() -> None:
@@ -34,6 +35,16 @@ def _load_dotenv() -> None:
         return
     except (OSError, ValueError) as exc:
         print(f"Warning: Failed to load .env file: {exc}", file=sys.stderr)
+
+
+def _maxmind_credentials() -> tuple[str, str] | None:
+    account_id = os.getenv("MAXMIND_ACCOUNT_ID", "").strip()
+    license_key = os.getenv("MAXMIND_LICENSE_KEY", "").strip()
+    if not account_id and not license_key:
+        return None
+    if not (account_id.isascii() and account_id.isdecimal() and license_key):
+        raise ValueError("Set both a numeric MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY, or leave both empty")
+    return account_id, license_key
 
 
 def load_settings() -> Settings:
@@ -57,5 +68,6 @@ def load_settings() -> Settings:
         clickhouse_db=os.getenv("CLICKHOUSE_DB", "mikro_traffic"),
         clickhouse_table=os.getenv("CLICKHOUSE_TABLE", "mikrotik_connections"),
         geoip_db_dir=Path(os.getenv("GEOIP_DB_DIR", ".")),
+        maxmind_auth=_maxmind_credentials(),
         user_agent=os.getenv("UA", "MikrotikTrafficScraper - yourmail@orgdomain.net"),
     )
